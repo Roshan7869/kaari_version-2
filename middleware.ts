@@ -1,6 +1,8 @@
 import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server'
 import { NextResponse, type NextRequest } from 'next/server'
 
+const CSRF_COOKIE_NAME = '__Host-csrf'
+
 // Route matchers
 const isProtectedRoute = createRouteMatcher([
   '/checkout',
@@ -11,6 +13,8 @@ const isProtectedRoute = createRouteMatcher([
   '/order-confirmation(.*)',
   '/orders',
   '/orders/(.*)',
+  '/wishlist',
+  '/wishlist/(.*)',
 ])
 const isAdminRoute = createRouteMatcher(['/admin', '/admin/(.*)'])
 const isAuthPage = createRouteMatcher(['/login', '/signup'])
@@ -31,12 +35,20 @@ function isSafeRedirectPath(path: string): boolean {
 function buildCsp(nonce: string): string {
   return [
     `default-src 'self'`,
-    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-eval' https://js.cashfree.com https://vercel.live https://apis.google.com https://*.clerk.com https://*.clerk.accounts.dev`,
+    // NOTE: 'unsafe-eval' required by Clerk SDK (uses eval internally).
+    // 'strict-dynamic' removed: with 'unsafe-eval' present it provides minimal
+    // security benefit, and it disables host-based allowlisting which blocks
+    // Clerk's dynamically-loaded browser scripts.
+    `script-src 'self' 'nonce-${nonce}' 'unsafe-eval' https://js.cashfree.com https://vercel.live https://apis.google.com https://*.clerk.com https://*.clerk.accounts.dev https://challenges.cloudflare.com https://va.vercel-scripts.com`,
+    // NOTE: 'unsafe-inline' required by Tailwind CSS + Framer Motion dynamic styles.
+    // In CSP3, nonce presence causes browsers to ignore 'unsafe-inline', so we
+    // must NOT include the nonce here — only 'unsafe-inline' allows dynamic styles.
     `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`,
     `font-src 'self' https://fonts.gstatic.com data:`,
     `img-src 'self' data: blob: https://*.supabase.co https://*.cloudinary.com https://images.unsplash.com https://lh3.googleusercontent.com https://*.googleusercontent.com https://img.clerk.com`,
-    `connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.cashfree.com https://sandbox.cashfree.com https://api.resend.com https://*.clerk.com https://*.clerk.accounts.dev https://vitals.vercel-insights.com https://*.vercel-analytics.com`,
-    `frame-src https://js.cashfree.com https://accounts.google.com https://*.clerk.com https://*.clerk.accounts.dev`,
+    `connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.cashfree.com https://sandbox.cashfree.com https://api.resend.com https://*.clerk.com https://*.clerk.accounts.dev https://clerk-telemetry.com https://challenges.cloudflare.com https://*.ingest.sentry.io https://*.ingest.de.sentry.io https://vitals.vercel-insights.com https://*.vercel-analytics.com`,
+    `frame-src https://js.cashfree.com https://accounts.google.com https://*.clerk.com https://*.clerk.accounts.dev https://challenges.cloudflare.com`,
+    `worker-src 'self' blob:`,
     `object-src 'none'`,
     `base-uri 'self'`,
     `form-action 'self' https://*.clerk.accounts.dev`,
@@ -47,8 +59,9 @@ function buildCsp(nonce: string): string {
 export default clerkMiddleware(async (auth, request: NextRequest) => {
   const { pathname } = request.nextUrl
 
-  // Per-request nonce for CSP
-  const nonce = Buffer.from(crypto.randomUUID()).toString('base64').slice(0, 22)
+  // Per-request nonce for CSP — Web Crypto API (Edge Runtime compatible)
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(16))
+  const nonce = btoa(Array.from(nonceBytes).map(b => String.fromCharCode(b)).join('')).slice(0, 22)
   const cspHeader = buildCsp(nonce)
   const requestHeaders = new Headers(request.headers)
   requestHeaders.set('x-nonce', nonce)
@@ -134,6 +147,21 @@ export default clerkMiddleware(async (auth, request: NextRequest) => {
 
   const response = NextResponse.next({ request: { headers: requestHeaders } })
   response.headers.set('Content-Security-Policy', cspHeader)
+
+  // Set CSRF cookie for checkout pages (HTTP-only, SameSite=Strict)
+  if (pathname === '/checkout' || pathname.startsWith('/checkout/')) {
+    // Web Crypto API — Edge Runtime compatible (replaces Node crypto.randomBytes)
+    const csrfBuffer = crypto.getRandomValues(new Uint8Array(32))
+    const csrfToken = Array.from(csrfBuffer, b => b.toString(16).padStart(2, '0')).join('')
+    response.cookies.set(CSRF_COOKIE_NAME, csrfToken, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'strict',
+      path: '/',
+      maxAge: 3600,
+    })
+  }
+
   return response
 })
 

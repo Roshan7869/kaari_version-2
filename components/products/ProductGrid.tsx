@@ -7,13 +7,15 @@ import { useQuery } from '@tanstack/react-query';
 import ProductCard, { type GridProduct } from './ProductCard';
 import FilterDrawer, { type FilterState } from './FilterDrawer';
 import { ProductCardSkeleton } from '@/components/ui/skeleton-loader';
-import { categories, getProductsByCategory, type Category, type Product } from '@/data/products';
 import { supabase } from '@/lib/supabase/client';
 import { resolveProductImageUrl } from '@/lib/product-media';
 import Image from 'next/image';
 
+type Category = 'All' | 'Crochet Handbags' | 'Crochet Hair Accessories' | 'Crochet Dolls' | 'Crochet Keychains' | 'Crochet Bouquet';
 type SortOption = 'featured' | 'newest' | 'most_popular' | 'best_rated' | 'price_low_high' | 'price_high_low' | 'name_az';
 type ViewMode = 'grid' | 'list';
+
+const DB_CATEGORIES: Category[] = ['All', 'Crochet Handbags', 'Crochet Hair Accessories', 'Crochet Dolls', 'Crochet Keychains', 'Crochet Bouquet'];
 
 interface DatabaseProduct extends GridProduct {
   compare_at_price?: number | null;
@@ -57,7 +59,7 @@ export default function ProductGrid() {
   // Initialise state from URL params
   const [active, setActive] = useState<Category>(() => {
     const cat = searchParams.get('cat');
-    return (categories.includes(cat as Category) ? cat : 'All') as Category;
+    return (DB_CATEGORIES.includes(cat as Category) ? cat : 'All') as Category;
   });
   const [sortBy, setSortBy] = useState<SortOption>(
     () => (searchParams.get('sort') as SortOption) ?? 'featured'
@@ -67,9 +69,10 @@ export default function ProductGrid() {
   const [drawerFilters, setDrawerFilters] = useState<FilterState>(DEFAULT_DRAWER_FILTERS);
   const [appliedFilters, setAppliedFilters] = useState<FilterState>(DEFAULT_DRAWER_FILTERS);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const [useDatabase, setUseDatabase] = useState(false);
   const search = searchParams.get('search') ?? '';
   const pageSize = 9;
+  const [totalCount, setTotalCount] = useState(0);
+  const [loadMoreCount, setLoadMoreCount] = useState(0);
 
   // Sync state → URL (replace, no scroll)
   useEffect(() => {
@@ -77,30 +80,32 @@ export default function ProductGrid() {
     if (active !== 'All') params.set('cat', active);
     if (sortBy !== 'featured') params.set('sort', sortBy);
     if (page > 1) params.set('page', String(page));
+    if (search) params.set('search', search);
 
     const qs = params.toString();
     router.replace(qs ? `/products?${qs}` : '/products', { scroll: false });
   }, [active, search, sortBy, page, router]);
 
-  useEffect(() => {
-    const checkDatabase = async () => {
-      try {
-        const { count } = await supabase
-          .from('products')
-          .select('*', { count: 'exact', head: true })
-          .eq('is_active', true);
-        setUseDatabase((count || 0) > 0);
-      } catch {
-        setUseDatabase(false);
-      }
-    };
-    checkDatabase();
-  }, []);
-
-  const { data: dbProducts = [], isLoading: dbLoading } = useQuery<DatabaseProduct[]>({
-    queryKey: ['products', active],
-    enabled: useDatabase,
+  // Fetch products with server-side pagination (Load More pattern)
+  const { data: dbProducts = [], isLoading } = useQuery<DatabaseProduct[]>({
+    queryKey: ['products', active, loadMoreCount],
+    enabled: true,
     queryFn: async () => {
+      // Fetch from offset 0 up to the current accumulated count
+      const fetchLimit = loadMoreCount + pageSize;
+
+      let countQuery = supabase
+        .from('products')
+        .select('id', { count: 'exact', head: true })
+        .eq('is_active', true);
+
+      if (active !== 'All') {
+        countQuery = countQuery.eq('category', active);
+      }
+
+      const { count } = await countQuery;
+      setTotalCount(count ?? 0);
+
       let query = supabase
         .from('products')
         .select(`
@@ -125,7 +130,10 @@ export default function ProductGrid() {
         query = query.eq('category', active);
       }
 
-      const { data, error } = await query.limit(120);
+      const { data, error } = await query
+        .order('created_at', { ascending: false })
+        .range(0, fetchLimit - 1);
+
       if (error) {
         console.error('Error fetching products:', error);
         return [];
@@ -135,7 +143,7 @@ export default function ProductGrid() {
         const createdDaysAgo = (Date.now() - new Date(p.created_at).getTime()) / 86400000;
         const badge: GridProduct['badge'] =
           (p.sold_count ?? 0) === 0 && !p.is_active ? 'sold_out'
-          : p.product_type === 'custom_request' ? 'custom'
+          : p.product_type === 'customized' ? 'custom'
           : createdDaysAgo < 30 ? 'new'
           : null;
         return {
@@ -157,26 +165,19 @@ export default function ProductGrid() {
     staleTime: 1000 * 60 * 5,
   });
 
-  const staticFiltered = getProductsByCategory(active);
-  const staticProducts: DisplayProduct[] = useMemo(
-    () =>
-      staticFiltered.map((product: Product) => ({
-        slug: product.slug,
-        title: product.name,
-        price: product.price,
-        image: product.images[0],
-        category: product.category,
-        average_rating: product.rating,
-        review_count: product.reviewCount,
-      })),
-    [staticFiltered],
-  );
-
-  const products: DisplayProduct[] = useDatabase ? dbProducts : staticProducts;
-  const isLoading = useDatabase && dbLoading;
+  const products: DisplayProduct[] = dbProducts;
 
   const filteredAndSortedProducts = useMemo(() => {
     let filtered = products;
+
+    // Search filter (from URL param or SearchModal)
+    if (search) {
+      const term = search.toLowerCase();
+      filtered = filtered.filter((p) =>
+        p.title.toLowerCase().includes(term) ||
+        p.category.toLowerCase().includes(term)
+      );
+    }
 
     // Applied drawer filters
     if (appliedFilters.maxPrice < DEFAULT_MAX_PRICE)
@@ -201,7 +202,7 @@ export default function ProductGrid() {
     if (sortBy === 'best_rated') return [...filtered].sort((a, b) => (b.average_rating ?? 0) - (a.average_rating ?? 0));
 
     return filtered;
-  }, [products, sortBy, appliedFilters]);
+  }, [products, search, sortBy, appliedFilters]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAndSortedProducts.length / pageSize));
   const paginatedProducts = filteredAndSortedProducts.slice(
@@ -209,7 +210,7 @@ export default function ProductGrid() {
     page * pageSize
   );
 
-  useEffect(() => { setPage(1); }, [active, sortBy, appliedFilters]);
+  useEffect(() => { setPage(1); setLoadMoreCount(0); }, [active, sortBy, appliedFilters]);
   useEffect(() => { if (page > totalPages) setPage(totalPages); }, [page, totalPages]);
 
   const drawerActiveCount = [
@@ -227,6 +228,11 @@ export default function ProductGrid() {
     setDrawerFilters(DEFAULT_DRAWER_FILTERS);
     setAppliedFilters(DEFAULT_DRAWER_FILTERS);
     setPage(1);
+    setLoadMoreCount(0);
+  }, []);
+
+  const handleLoadMore = useCallback(() => {
+    setLoadMoreCount((prev) => prev + pageSize);
   }, []);
 
   return (
@@ -242,7 +248,7 @@ export default function ProductGrid() {
           setDrawerFilters(DEFAULT_DRAWER_FILTERS);
           setAppliedFilters(DEFAULT_DRAWER_FILTERS);
         }}
-        allCategories={categories.filter((c) => c !== 'All')}
+        allCategories={DB_CATEGORIES.filter((c) => c !== 'All')}
       />
 
       {/* Shop Hero Banner */}
@@ -317,7 +323,7 @@ export default function ProductGrid() {
 
             {/* Scrollable category pills — centre flex-1 */}
             <div className="flex items-center gap-2 overflow-x-auto flex-1 scrollbar-hide">
-              {categories.map((cat) => (
+              {DB_CATEGORIES.map((cat) => (
                 <button
                   key={cat}
                   onClick={() => setActive(cat as Category)}
@@ -383,7 +389,7 @@ export default function ProductGrid() {
           {/* Result count */}
           {!isLoading && (
             <p className="font-body text-xs text-muted-foreground mb-6">
-              Showing <strong>{filteredAndSortedProducts.length}</strong> product{filteredAndSortedProducts.length !== 1 ? 's' : ''}
+              Showing <strong>{filteredAndSortedProducts.length}</strong> of <strong>{totalCount}</strong> product{totalCount !== 1 ? 's' : ''}
             </p>
           )}
 
@@ -483,6 +489,18 @@ export default function ProductGrid() {
                 aria-label="Next page"
               >
                 ›
+              </button>
+            </div>
+          )}
+
+          {/* Load More button */}
+          {dbProducts.length > 0 && totalCount > (loadMoreCount + pageSize) && (
+            <div className="flex justify-center mt-8">
+              <button
+                onClick={handleLoadMore}
+                className="px-8 py-3 bg-[#8B1F2A] text-white font-body text-sm tracking-[0.1em] uppercase rounded-md hover:bg-[#6e1820] transition-colors"
+              >
+                Load More Products
               </button>
             </div>
           )}

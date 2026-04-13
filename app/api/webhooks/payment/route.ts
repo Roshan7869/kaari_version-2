@@ -109,7 +109,7 @@ async function processWebhookInBackground(params: {
         if (orderId) {
           const { data: order } = await supabase
             .from('orders')
-            .select('id, status, user_id, cart_id')
+            .select('id, status, user_id, cart_id, total_amount')
             .eq('order_number', orderId)
             .maybeSingle();
 
@@ -119,6 +119,27 @@ async function processWebhookInBackground(params: {
               .update({ status: 'paid', payment_status: 'paid' })
               .eq('id', order.id);
             eventResult = { newStatus: 'paid', oldStatus: order.status };
+
+            // Insert payment record for financial reconciliation
+            if (cfPaymentId) {
+              const { error: paymentInsertError } = await supabase
+                .from('payments')
+                .insert({
+                  order_id: order.id,
+                  amount: order.total_amount ?? 0,
+                  currency: 'INR',
+                  status: 'completed',
+                  provider: 'cashfree',
+                  external_transaction_id: cfPaymentId,
+                });
+              if (paymentInsertError) {
+                logger.error('Failed to insert payment record on webhook success', {
+                  error: paymentInsertError.message,
+                  orderId: order.id,
+                  cfPaymentId,
+                });
+              }
+            }
 
             // Queue order confirmation email
             const { data: userProfile } = await supabase
@@ -138,18 +159,15 @@ async function processWebhookInBackground(params: {
                 });
             }
 
-            // Clear the specific cart that was checked out (not ALL user carts)
+            // Clear the specific cart that was checked out (never delete ALL user carts)
             if (order.cart_id) {
               await supabase
                 .from('cart_items')
                 .delete()
                 .eq('cart_id', order.cart_id);
             } else {
-              // Fallback: if no cart_id on order, clear by user_id
-              await supabase
-                .from('cart_items')
-                .delete()
-                .eq('user_id', order.user_id);
+              // FIX-PY2: No cart_id on order — log warning instead of deleting ALL user carts
+              logger.warn('Cannot clear cart: order has no cart_id', { orderId: order.id, userId: order.user_id });
             }
           }
         }
@@ -272,16 +290,60 @@ async function processWebhookInBackground(params: {
       cfPaymentId
     });
 
-    // Update webhook event status to FAILED
+    // Update webhook event status to FAILED and schedule retry
     if (webhookEventId) {
-      await supabase
+      // Exponential backoff: 1min (1st), 5min (2nd), 15min (3rd)
+      const BACKOFF_MS = [60_000, 300_000, 900_000];
+
+      // Read current retry_count
+      const { data: currentEvent } = await supabase
         .from('webhook_events')
-        .update({
-          status: 'FAILED',
-          error: err.message,
-          processed_at: new Date().toISOString(),
-        })
-        .eq('id', webhookEventId);
+        .select('retry_count')
+        .eq('id', webhookEventId)
+        .maybeSingle();
+
+      const currentRetryCount = currentEvent?.retry_count ?? 0;
+      const nextRetryCount = currentRetryCount + 1;
+
+      if (nextRetryCount >= 3) {
+        // Max retries reached — move to DEAD_LETTER
+        await supabase
+          .from('webhook_events')
+          .update({
+            status: 'DEAD_LETTER',
+            retry_count: nextRetryCount,
+            next_retry_at: null,
+            error: `DEAD_LETTER after 3 retries: ${err.message}`,
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+
+        logger.error('Webhook event moved to DEAD_LETTER', {
+          eventId: webhookEventId,
+          retryCount: nextRetryCount,
+        });
+      } else {
+        // Schedule retry with exponential backoff
+        const backoff = BACKOFF_MS[nextRetryCount - 1] ?? BACKOFF_MS[BACKOFF_MS.length - 1];
+        const nextRetryAt = new Date(Date.now() + backoff).toISOString();
+
+        await supabase
+          .from('webhook_events')
+          .update({
+            status: 'FAILED',
+            retry_count: nextRetryCount,
+            next_retry_at: nextRetryAt,
+            error: err.message,
+            processed_at: new Date().toISOString(),
+          })
+          .eq('id', webhookEventId);
+
+        logger.warn('Webhook event failed, retry scheduled', {
+          eventId: webhookEventId,
+          retryCount: nextRetryCount,
+          nextRetryAt,
+        });
+      }
     }
   }
 }
@@ -320,15 +382,22 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // ── 4.1 Verify timestamp freshness (prevent replay attacks) ────────
     const timestampNum = parseInt(timestamp, 10);
     const currentTime = Date.now();
-    const timeDiff = Math.abs(currentTime - timestampNum);
 
-    // Reject webhooks older than 5 minutes (300,000 ms)
-    if (isNaN(timestampNum) || timeDiff > 300000) {
+    // Reject webhooks older than 5 minutes (300,000 ms) or from the future
+    if (isNaN(timestampNum) || !timestamp) {
+      logger.warn('Webhook rejected: missing or invalid timestamp', { timestamp });
+      return NextResponse.json({ error: 'Invalid timestamp' }, { status: 400 });
+    }
+    if (timestampNum > currentTime + 30000) {
+      logger.warn('Webhook rejected: future timestamp', { timestamp, currentTime });
+      return NextResponse.json({ error: 'Future timestamp' }, { status: 400 });
+    }
+    if (currentTime - timestampNum > 300000) {
       logger.warn('Webhook rejected: stale timestamp', {
         timestamp,
         currentTime,
-        timeDiffMs: timeDiff,
-        maxAllowedDiff: 300000
+        ageMs: currentTime - timestampNum,
+        maxAllowedAge: 300000
       });
       return NextResponse.json({ error: 'Stale webhook' }, { status: 400 });
     }
@@ -380,13 +449,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // ── 8. Atomic INSERT for deduplication + event logging ────────────
     // Record webhook receipt BEFORE doing any heavy work.
     // Atomic INSERT catches duplicate key violations (no TOCTOU race).
-    if (cashfreeSessionId && cfPaymentId) {
-      const { data: insertedEvent, error: insertError } = await supabase
+    // FIX-PY1: Process webhook if we have EITHER session ID or payment ID (OR logic, not AND)
+    if (cashfreeSessionId || cfPaymentId) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { data: insertedEvent, error: insertError } = await (supabase as any)
         .from('webhook_events')
         .insert({
-          cf_payment_id: cfPaymentId,
+          cf_payment_id: cfPaymentId || null,
           event_type: event,
-          cashfree_session_id: cashfreeSessionId,
+          order_id: cashfreeSessionId ?? null,
           status: 'RECEIVED',
           received_at: new Date().toISOString(),
         })

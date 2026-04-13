@@ -4,9 +4,17 @@
  *
  * Supports: UPI, Cards, NetBanking, Wallets, EMI, Pay Later
  * Currency: INR (Indian Rupees)
+ *
+ * SECURITY: This module MUST only be imported in server-side code.
+ * It contains API credentials (appId, secretKey, webhookSecret)
+ * that must NEVER be exposed to the client bundle.
+ * The 'server-only' import ensures a build-time error if imported client-side.
  */
 
-import { supabase } from '@/lib/supabase/client';
+import 'server-only';
+
+import { createAdminClient } from '@/lib/supabase/admin';
+import { config as appConfig } from '@/lib/config';
 import { logger } from '@/lib/logger';
 import { fetchWithRetry } from '@/lib/fetch-with-timeout';
 
@@ -225,8 +233,9 @@ export async function createCashfreeOrder(params: {
 
     const data = await response.json();
 
-    // Store session in database
-    await supabase.from('cashfree_sessions').insert({
+    // Store session in database (server-side, use admin client)
+    const admin = createAdminClient();
+    await admin.from('cashfree_sessions').insert({
       order_id: params.orderId,
       cf_order_id: data.cf_order_id,
       cf_payment_session_id: data.payment_session_id,
@@ -250,7 +259,7 @@ export async function createCashfreeOrder(params: {
       order_currency: params.currency || 'INR',
       order_status: 'ACTIVE',
       customer_details: orderPayload.customer_details,
-      payment_link: `${window.location.origin}/pay/${data.payment_session_id}`,
+      payment_link: `${appConfig.appUrl}/pay/${data.payment_session_id}`,
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -364,70 +373,10 @@ export async function getCashfreePaymentDetails(
 }
 
 /**
- * Verify Cashfree webhook signature (Node.js version - use in API routes)
- * CRITICAL: Validates HMAC-SHA256 signature with timing-safe comparison
- *
- * Cashfree signs: x-webhook-timestamp + rawBody
- * See: https://docs.cashfree.com/docs/webhooks/verify-signature
+ * NOTE: Webhook signature verification has been moved to lib/cashfree-server.ts
+ * which uses the 'server-only' guard and Node.js crypto module directly.
+ * Use `verifyCashfreeWebhookSignature` from '@/lib/cashfree-server' in API routes.
  */
-export function verifyCashfreeWebhookSignature(
-  rawBody: string,
-  signature: string,
-  timestamp: string,
-  secret: string
-): boolean {
-  if (!secret || !signature) {
-    logger.warn('WEBHOOK: Missing secret or signature');
-    return false;
-  }
-
-  try {
-    // Import Node.js crypto at runtime (works in Next.js Edge functions and API routes)
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const cryptoModule = require('crypto');
-
-    const signedPayload = timestamp + rawBody;
-    const expected = cryptoModule
-      .createHmac('sha256', secret)
-      .update(signedPayload)
-      .digest('base64');
-
-    const sigBuffer      = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expected);
-
-    // Timing-safe comparison prevents timing attacks
-    if (sigBuffer.length !== expectedBuffer.length) return false;
-
-    return cryptoModule.timingSafeEqual(sigBuffer, expectedBuffer);
-  } catch (error) {
-    logger.error('Webhook signature verification failed:', error);
-    return false;
-  }
-}
-
-/**
- * Sync version for Node.js environments
- * Uses timingSafeEqual to prevent timing attacks
- */
-export async function verifyCashfreeWebhookSignatureNode(
-  payload: string,
-  signature: string,
-  secret: string
-): Promise<boolean> {
-  // Dynamic import for Node.js environments (Edge Functions, etc.)
-  const crypto = await import('crypto');
-  const expectedSignature = crypto
-    .createHmac('sha256', secret)
-    .update(payload)
-    .digest('base64');
-
-  const sigBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expectedSignature);
-
-  if (sigBuffer.length !== expectedBuffer.length) return false;
-
-  return crypto.timingSafeEqual(sigBuffer, expectedBuffer);
-}
 
 /**
  * Create a dummy session when Cashfree is not configured
@@ -530,8 +479,6 @@ export default {
   createCashfreeOrder,
   getCashfreePaymentSession,
   getCashfreePaymentDetails,
-  verifyCashfreeWebhookSignature,
-  verifyCashfreeWebhookSignatureNode,
   getCashfreeCheckoutUrl,
   getCashfreeCheckoutUrlAsync,
 };
